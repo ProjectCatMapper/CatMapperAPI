@@ -5,23 +5,26 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+from datetime import date
 from pathlib import Path
-from urllib.parse import quote
+from urllib.parse import quote, urlsplit
 
-from rdflib import Graph, Literal, Namespace, RDF, RDFS, URIRef
+from rdflib import BNode, Graph, Literal, Namespace, RDF, RDFS, URIRef
 from rdflib.namespace import DCAT, DCTERMS, OWL, PROV, SKOS, XSD
 
 from .utils import getDriver, getQuery
 from .assertion_index import assertion_digest, lookup_assertion, remember_assertions
 from .assertion_identity import assertion_token, validate_collision_groups
+from .event_types import parent_context_entries
 
 
-ONTOLOGY_VERSION = "2026.08.18"
+ONTOLOGY_VERSION = "2026.12.11"
 ONTOLOGY_IRI = "https://catmapper.org/ontology/catmapper"
 CONTEXT_IRI = "https://catmapper.org/contexts/catmapper"
 RESOURCE_BASE = "https://catmapper.org"
 CAT = Namespace(f"{ONTOLOGY_IRI}#")
 GEO = Namespace("http://www.opengis.net/ont/geosparql#")
+DCAT_VERSION = URIRef("http://www.w3.org/ns/dcat#version")
 MAX_ASSERTIONS_PER_RESPONSE = 500
 MAX_HIERARCHY_LINKS = 500
 
@@ -39,11 +42,23 @@ STRUCTURAL_LABELS = {
     "VARIABLE",
 }
 
+INTERNAL_LABELS = frozenset({
+    "ALL NODES", "ANY DOMAIN", "CATEGORY", "DELETED", "DISTRICT", "LABEL",
+    "LOG", "METADATA", "PROPERTY", "TRANSLATION", "USER", "VECTOR",
+})
+LANGUOID_LABELS = frozenset({"DIALECT", "FAMILY", "LANGUAGE", "LANGUOID"})
+EVENT_TYPES = {
+    "HIERARCHY": CAT.HierarchyEventType,
+    "FOLLOWS": CAT.FollowsEventType,
+    "SPLIT": CAT.SplitEventType,
+    "MERGED": CAT.MergedEventType,
+    "SPLITMERGE": CAT.SplitMergeEventType,
+}
+
 CONTEXT_PROPERTIES = {
     "country": CAT.geographicContext,
     "district": CAT.geographicContext,
     "parent": CAT.contextConcept,
-    "parentContext": CAT.parentContextConcept,
     "language": CAT.contextConcept,
     "religion": CAT.contextConcept,
     "occupation": CAT.contextConcept,
@@ -89,6 +104,16 @@ RETURN labels(n) AS labels,
        n.Note AS note,
        n.shortName AS shortName,
        n.yearPublished AS yearPublished,
+       n.District AS district,
+       n.Subdistrict AS subdistrict,
+       n.parent AS parent,
+       n.recordStart AS coverageStart,
+       n.recordEnd AS coverageEnd,
+       n.Unit AS unitOfObservation,
+       n.glottocode AS glottocode,
+       n.ISO2 AS iso2,
+       n.ISO3 AS iso3,
+       n.ISONumeric AS isoNumeric,
        replacement.CMID AS replacementCmid
 LIMIT 2
 """
@@ -108,6 +133,10 @@ RETURN d.CMID AS datasetCmid,
        properties(r)['recordEnd'] AS recordEnd,
        properties(r)['yearStart'] AS yearStart,
        properties(r)['yearEnd'] AS yearEnd,
+       properties(r)['Dataset'] AS sourceDatasets,
+       CASE WHEN EXISTS {
+           MATCH (scheme:LABEL {CMName: r.label})
+       } THEN r.label END AS sourceDomain,
        properties(r)['country'] AS country,
        properties(r)['district'] AS district,
        properties(r)['parent'] AS parent,
@@ -148,18 +177,19 @@ MATCH (n:CATEGORY {CMID: $cmid})
 OPTIONAL MATCH (n)-[outRel:CONTAINS]->(child:CATEGORY)
 WITH n, collect({direction: 'out', otherCmid: child.CMID,
                  sourceLabels: labels(n), targetLabels: labels(child),
-                 eventType: outRel.eventType}) AS outgoing
+                 eventType: outRel.eventType, eventDate: outRel.eventDate}) AS outgoing
 OPTIONAL MATCH (parent:CATEGORY)-[inRel:CONTAINS]->(n)
 WITH outgoing, collect({direction: 'in', otherCmid: parent.CMID,
                         sourceLabels: labels(parent), targetLabels: labels(n),
-                        eventType: inRel.eventType}) AS incoming
+                        eventType: inRel.eventType, eventDate: inRel.eventDate}) AS incoming
 RETURN outgoing + incoming AS links
 """
 
 DOMAIN_SCHEME_QUERY = """
 MATCH (label:LABEL)
 WHERE toLower(label.CMName) = $slug
-RETURN label.CMName AS label, label.groupLabel AS groupLabel
+RETURN label.CMName AS label, label.groupLabel AS groupLabel,
+       label.displayName AS displayName, label.wikidataQID AS wikidataQID
 LIMIT 2
 """
 
@@ -238,6 +268,134 @@ def _add_integer(graph, subject, predicate, value):
     if len(values) != 1 or not _INTEGER.fullmatch(values[0]):
         return
     graph.add((subject, predicate, Literal(int(values[0]), datatype=XSD.integer)))
+
+
+def _http_url(text):
+    if re.search(r'[\s<>"{}|\\^\x60\x00-\x1f\x7f]', text):
+        return False
+    try:
+        url = urlsplit(text)
+        return url.scheme in {"http", "https"} and bool(url.hostname) and url.username is None
+    except ValueError:
+        return False
+
+
+def _coverage_date(text):
+    if re.fullmatch(r"[0-9]{4}(?:-(?:0[1-9]|1[0-2]))?", text) and text[:4] != "0000":
+        return Literal(text, datatype=XSD.gYear if len(text) == 4 else XSD.gYearMonth)
+    if re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", text):
+        try:
+            return Literal(date.fromisoformat(text))
+        except ValueError:
+            pass
+    return None
+
+
+def _add_dataset_metadata(graph, database, subject, record):
+    for text in _as_values(record.get("datasetLocation")):
+        if _http_url(text):
+            graph.add((subject, DCAT.landingPage, URIRef(text)))
+        else:
+            graph.add((subject, CAT.datasetLocationText, Literal(text)))
+    for text in _as_values(record.get("datasetScope")):
+        if text.casefold() in {"people", "persons", "individuals", "objects", "households"}:
+            graph.add((subject, CAT.unitOfObservation, Literal(text)))
+        else:
+            coverage = BNode()
+            graph.add((subject, DCTERMS.coverage, coverage))
+            graph.add((coverage, RDFS.label, Literal(text)))
+    _add_text(graph, subject, DCAT_VERSION, record.get("datasetVersion"))
+    _add_text(graph, subject, CAT.unitOfObservation, record.get("unitOfObservation"))
+    _add_text(graph, subject, DCTERMS.temporal, record.get("applicableYears"))
+    period = BNode()
+    has_endpoint = False
+    for field, predicate, text_predicate in (
+        ("coverageStart", DCAT.startDate, CAT.coverageStartText),
+        ("coverageEnd", DCAT.endDate, CAT.coverageEndText),
+    ):
+        for text in _as_values(record.get(field)):
+            value = _coverage_date(text)
+            if value is None:
+                graph.add((subject, text_predicate, Literal(text)))
+            else:
+                graph.add((period, predicate, value))
+                has_endpoint = True
+    if has_endpoint:
+        graph.add((subject, DCTERMS.temporal, period))
+        graph.add((period, RDF.type, DCTERMS.PeriodOfTime))
+
+    dataset_prefix = "AD" if database == "archamap" else "SD"
+    concept_prefix = "AM" if database == "archamap" else "SM"
+    for field in ("district", "subdistrict"):
+        for value in _as_values(record.get(field)):
+            if re.fullmatch(f"{concept_prefix}[0-9]+", value):
+                graph.add((subject, DCTERMS.spatial, canonical_resource_iri(database, value)))
+            elif field == "subdistrict":
+                graph.add((subject, CAT.subdistrictText, Literal(value)))
+    for cmid in _as_values(record.get("parent")):
+        if re.fullmatch(f"{dataset_prefix}[0-9]+", cmid) and cmid != record.get("cmid"):
+            graph.add((subject, DCTERMS.isPartOf, canonical_resource_iri(database, cmid)))
+
+
+def _add_identifiers(graph, database, subject, record, labels):
+    if "ADM0" in labels and not (database == "sociomap" and labels & LANGUOID_LABELS):
+        fields = (
+            ("iso2", CAT.iso3166Alpha2, r"[A-Z]{2}"),
+            ("iso3", CAT.iso3166Alpha3, r"[A-Z]{3}"),
+            ("isoNumeric", CAT.iso3166Numeric, r"[0-9]{3}"),
+        )
+    elif database == "sociomap" and labels & LANGUOID_LABELS:
+        fields = (("iso3", CAT.iso639Alpha3, r"[a-z]{3}"),)
+        for code in _as_values(record.get("glottocode")):
+            if re.fullmatch(r"[a-z0-9]{4}[0-9]{4}", code):
+                graph.add((subject, CAT.glottocode, Literal(code)))
+                graph.add((subject, SKOS.exactMatch, URIRef(f"https://glottolog.org/resource/languoid/id/{code}")))
+    else:
+        return
+    for field, predicate, pattern in fields:
+        for value in _as_values(record.get(field)):
+            if re.fullmatch(pattern, value):
+                graph.add((subject, predicate, Literal(value)))
+
+
+def _add_event_description(graph, assertion, parent, child, kind, event_date):
+    if kind not in EVENT_TYPES:
+        return
+    text = str(event_date).strip() if event_date is not None else ""
+    if text.upper() == "NULL":
+        text = ""
+    digest = hashlib.sha256(json.dumps([assertion, parent, child, kind, text]).encode()).hexdigest()
+    event = BNode(f"context{digest}")
+    graph.add((event, RDF.type, CAT.ContextEvent))
+    graph.add((event, CAT.contextParent, parent))
+    graph.add((event, CAT.contextChild, child))
+    graph.add((event, CAT.contextEventType, EVENT_TYPES[kind]))
+    if text:
+        graph.add((event, CAT.eventDateText, Literal(text)))
+    if assertion is not None:
+        graph.add((assertion, CAT.hasContextEvent, event))
+        graph.add((event, PROV.wasDerivedFrom, assertion))
+
+
+def _add_parent_context(graph, database, assertion, concept, value):
+    entries = []
+    for item in value if isinstance(value, list) else [value]:
+        if isinstance(item, str) and re.fullmatch(r"(?:AM|SM)[0-9]+", item.strip()):
+            entries.append({"parent": item.strip()})
+        else:
+            try:
+                entries.extend(parent_context_entries(item))
+            except ValueError:
+                continue
+    prefix = "AM" if database == "archamap" else "SM"
+    for entry in entries:
+        parent_cmid = str(entry.get("parent") or "").strip()
+        if not re.fullmatch(f"{prefix}[0-9]+", parent_cmid):
+            continue
+        parent = canonical_resource_iri(database, parent_cmid)
+        graph.add((assertion, CAT.parentContextConcept, parent))
+        kind = str(entry.get("eventType") or "").strip().upper()
+        _add_event_description(graph, assertion, parent, concept, kind, entry.get("eventDate"))
 
 
 def _bind_namespaces(graph: Graph) -> None:
@@ -332,6 +490,16 @@ def _add_contains_event_type_triples(graph, database, source, target, row):
         predicate = CONTAINS_EVENT_TYPE_PREDICATES.get(event_type)
         if predicate is not None:
             graph.add((source, predicate, target))
+    # Derived CONTAINS fields are positional. Preserve repeated event types
+    # and null placeholders when pairing dates with their types.
+    raw_types = row.get("eventType")
+    raw_dates = row.get("eventDate")
+    types = raw_types if isinstance(raw_types, (list, tuple)) else [raw_types]
+    dates = raw_dates if isinstance(raw_dates, (list, tuple)) else [raw_dates]
+    if len(types) == len(dates):
+        for kind, event_date in zip(types, dates):
+            if event_date is not None and str(event_date).strip().upper() not in {"", "NULL"}:
+                _add_event_description(graph, None, source, target, str(kind or "").strip().upper(), event_date)
 
 
 def _add_assertion(graph, database, row, multiplicities):
@@ -363,6 +531,15 @@ def _add_assertion(graph, database, row, multiplicities):
     _add_text(graph, assertion, CAT.recordEnd, row.get("recordEnd"))
     _add_integer(graph, assertion, CAT.yearStart, row.get("yearStart"))
     _add_integer(graph, assertion, CAT.yearEnd, row.get("yearEnd"))
+    _add_parent_context(graph, database, assertion, concept, row.get("parentContext"))
+    dataset_prefix = "AD" if database == "archamap" else "SD"
+    for cmid in _as_values(row.get("sourceDatasets")):
+        if re.fullmatch(f"{dataset_prefix}[0-9]+", cmid):
+            graph.add((assertion, PROV.wasDerivedFrom, canonical_resource_iri(database, cmid)))
+    for label in _as_values(row.get("sourceDomain")):
+        if label not in INTERNAL_LABELS:
+            scheme = domain_scheme_iri(database, label)
+            graph.add((assertion, CAT.assertedDomainScheme, scheme))
 
     for field, predicate in CONTEXT_PROPERTIES.items():
         for context_cmid in _as_values(row.get(field)):
@@ -525,17 +702,15 @@ def project_resource(database, record, assertions=None, multiplicities=None, hie
 
     if "DATASET" in labels:
         _add_text(graph, subject, DCTERMS.bibliographicCitation, record.get("datasetCitation"))
-        _add_text(graph, subject, DCTERMS.source, record.get("datasetLocation"))
-        _add_text(graph, subject, DCTERMS.extent, record.get("datasetScope"))
-        _add_text(graph, subject, DCTERMS.hasVersion, record.get("datasetVersion"))
-        _add_text(graph, subject, DCTERMS.temporal, record.get("applicableYears"))
+        _add_dataset_metadata(graph, database, subject, record)
         _add_text(graph, subject, SKOS.altLabel, record.get("shortName"))
         year = _as_values(record.get("yearPublished"))
         if len(year) == 1 and re.fullmatch(r"[0-9]{4}", year[0]):
             graph.add((subject, DCTERMS.issued, Literal(year[0], datatype=XSD.gYear)))
 
     if "CATEGORY" in labels:
-        for label in sorted(labels - STRUCTURAL_LABELS):
+        _add_identifiers(graph, database, subject, record, labels)
+        for label in sorted(labels - STRUCTURAL_LABELS - INTERNAL_LABELS):
             scheme = domain_scheme_iri(database, label)
             graph.add((subject, CAT.inDomainScheme, scheme))
             graph.add((scheme, RDF.type, CAT.DomainScheme))
@@ -682,6 +857,8 @@ def fetch_domain_scheme_projection(database, slug):
         raise MalformedPublicResource("Domain scheme identifier is ambiguous.")
 
     label = str(rows[0].get("label") or "").strip()
+    if label in INTERNAL_LABELS:
+        raise ResourceNotFound("Public CatMapper domain scheme not found.")
     subject = domain_scheme_iri(database, label)
     graph = Graph()
     _bind_namespaces(graph)
@@ -689,9 +866,14 @@ def fetch_domain_scheme_projection(database, slug):
     graph.add((subject, RDF.type, SKOS.ConceptScheme))
     graph.add((subject, CAT.inDatabase, DATABASES[database]))
     graph.add((subject, CAT.projectionOntologyVersion, Literal(ONTOLOGY_VERSION)))
-    graph.add((subject, RDFS.label, Literal(label, lang="en")))
+    display_name = _as_values(rows[0].get("displayName")) or [label]
+    graph.add((subject, RDFS.label, Literal(display_name[0], lang="en")))
+    graph.add((subject, SKOS.prefLabel, Literal(display_name[0], lang="en")))
+    qids = _as_values(rows[0].get("wikidataQID"))
+    if len(qids) == 1 and re.fullmatch(r"Q[1-9][0-9]*", qids[0]):
+        graph.add((subject, DCTERMS.subject, URIRef(f"https://www.wikidata.org/entity/{qids[0]}")))
     group_label = str(rows[0].get("groupLabel") or "").strip()
-    if group_label and group_label != label:
+    if group_label and group_label != label and group_label not in INTERNAL_LABELS:
         graph.add((subject, DCTERMS.isPartOf, domain_scheme_iri(database, group_label)))
     return graph
 

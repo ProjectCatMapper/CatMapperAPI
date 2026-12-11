@@ -46,6 +46,16 @@ RETURN labels(n) AS labels,
        n.Note AS note,
        n.shortName AS shortName,
        n.yearPublished AS yearPublished,
+       n.District AS district,
+       n.Subdistrict AS subdistrict,
+       n.parent AS parent,
+       n.recordStart AS coverageStart,
+       n.recordEnd AS coverageEnd,
+       n.Unit AS unitOfObservation,
+       n.glottocode AS glottocode,
+       n.ISO2 AS iso2,
+       n.ISO3 AS iso3,
+       n.ISONumeric AS isoNumeric,
        replacement.CMID AS replacementCmid
 """
 
@@ -63,6 +73,10 @@ RETURN d.CMID AS datasetCmid,
        properties(r)['recordEnd'] AS recordEnd,
        properties(r)['yearStart'] AS yearStart,
        properties(r)['yearEnd'] AS yearEnd,
+       properties(r)['Dataset'] AS sourceDatasets,
+       CASE WHEN EXISTS {
+           MATCH (scheme:LABEL {CMName: r.label})
+       } THEN r.label END AS sourceDomain,
        properties(r)['country'] AS country,
        properties(r)['district'] AS district,
        properties(r)['parent'] AS parent,
@@ -94,7 +108,8 @@ RETURN source.CMID AS sourceCmid,
        target.CMID AS targetCmid,
        labels(source) AS sourceLabels,
        labels(target) AS targetLabels,
-       r.eventType AS eventType
+       r.eventType AS eventType,
+       r.eventDate AS eventDate
 """
 
 

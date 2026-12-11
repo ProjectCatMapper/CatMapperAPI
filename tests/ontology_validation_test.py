@@ -22,14 +22,14 @@ def _ontology_graph():
 def test_ontology_release_metadata_and_signatures():
     graph = _ontology_graph()
     series = URIRef("https://catmapper.org/ontology/catmapper")
-    version = URIRef("https://catmapper.org/ontology/catmapper/2026.08.18")
-    prior = URIRef("https://catmapper.org/ontology/catmapper/2026.07.21")
+    version = URIRef("https://catmapper.org/ontology/catmapper/2026.12.11")
+    prior = URIRef("https://catmapper.org/ontology/catmapper/2026.08.18")
 
     assert (series, RDF.type, OWL.Ontology) in graph
     assert (series, OWL.versionIRI, version) in graph
-    assert (series, OWL.versionInfo, Literal("2026.08.18")) in graph
+    assert (series, OWL.versionInfo, Literal("2026.12.11")) in graph
     assert (series, OWL.priorVersion, prior) in graph
-    assert (series, DCTERMS.issued, Literal("2026-08-18", datatype=XSD.date)) in graph
+    assert (series, DCTERMS.issued, Literal("2026-12-11", datatype=XSD.date)) in graph
 
     categories = [OWL.ObjectProperty, OWL.DatatypeProperty, OWL.AnnotationProperty]
     for term in set(graph.subjects(RDF.type, None)):
